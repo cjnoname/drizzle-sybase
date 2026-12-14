@@ -19,7 +19,7 @@
 #
 set -euo pipefail
 
-FREETDS_VERSION="${FREETDS_VERSION:-1.5.17}"
+FREETDS_VERSION="${FREETDS_VERSION:-1.6.4}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 DEPS_DIR="$ROOT_DIR/deps/freetds"
@@ -50,7 +50,7 @@ echo "FreeTDS version: $FREETDS_VERSION"
 # SHA-256 of each FreeTDS release tarball this script builds (checked before it
 # is extracted, also when cached). A version not listed here is refused.
 case "$FREETDS_VERSION" in
-  1.5.17) FREETDS_SHA256=8d154ce458d1825a8625b0ef1c3288afecfc32b3a09015a5ece4fbdf8aafd144 ;;
+  1.6.4) FREETDS_SHA256=eca991ee36bc4e514880c0fd4d0042acf522248a630bd8643f4b2dfa06fc1c66 ;;
   *) echo "No known SHA-256 for FreeTDS $FREETDS_VERSION: add it to scripts/build.sh" >&2; exit 1 ;;
 esac
 

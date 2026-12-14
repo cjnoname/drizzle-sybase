@@ -2,7 +2,7 @@
 #
 # Pack this package as it would be published, check what the tarball holds,
 # install it into an empty project as an application would, and load it there:
-# on Linux in AWS Lambda's Node.js 24 image (Amazon Linux 2023, glibc 2.34) for
+# on Linux in AWS Lambda's Node.js 26 image (Amazon Linux 2023, glibc 2.34) for
 # this machine's architecture, elsewhere with the Node.js running this script.
 # Catches a tarball missing a binary, its loader or the material to rebuild it,
 # and a Linux binary Lambda cannot load.
@@ -72,7 +72,7 @@ if [ "$(uname -s)" = "Linux" ]; then
     *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
   esac
   docker run --rm --pull always --platform "$DOCKER_PLATFORM" --entrypoint node -v "$WORK:/w" -w /w/app \
-    public.ecr.aws/lambda/nodejs:24 \
+    public.ecr.aws/lambda/nodejs:26 \
     /w/smoke-native.ts --package /w/app
 else
   node "$WORK/smoke-native.ts" --package "$WORK/app"

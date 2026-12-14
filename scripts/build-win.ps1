@@ -19,7 +19,7 @@
 #
 $ErrorActionPreference = "Stop"
 
-$FreeTdsVersion = if ($env:FREETDS_VERSION) { $env:FREETDS_VERSION } else { "1.5.17" }
+$FreeTdsVersion = if ($env:FREETDS_VERSION) { $env:FREETDS_VERSION } else { "1.6.4" }
 $RootDir = Resolve-Path "$PSScriptRoot\.."
 $DepsDir = Join-Path $RootDir "deps\freetds"
 $BuildDir = Join-Path $RootDir "build-freetds"
@@ -33,7 +33,7 @@ Write-Host "Root dir: $RootDir"
 # ---------------------------------------------------------------------------
 
 # SHA-256 of each FreeTDS release tarball (as in scripts/build.sh).
-$FreeTdsSha256 = @{ "1.5.17" = "8d154ce458d1825a8625b0ef1c3288afecfc32b3a09015a5ece4fbdf8aafd144" }[$FreeTdsVersion]
+$FreeTdsSha256 = @{ "1.6.4" = "eca991ee36bc4e514880c0fd4d0042acf522248a630bd8643f4b2dfa06fc1c66" }[$FreeTdsVersion]
 if (-not $FreeTdsSha256) { throw "No known SHA-256 for FreeTDS $FreeTdsVersion: add it to scripts/build-win.ps1" }
 
 # The same patches scripts/build.sh and the release workflow apply. They need

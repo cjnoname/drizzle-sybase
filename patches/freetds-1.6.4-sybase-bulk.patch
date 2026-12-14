@@ -1,27 +1,15 @@
-Sybase ASE bulk copy fixes from FreeTDS master, backported to FreeTDS 1.5.17.
+Sybase ASE bulk copy fixes for FreeTDS 1.6.4.
 
-None of these are in a FreeTDS release yet (1.5.21 is the latest at the time of
-writing); they are expected in 1.6. Remove this patch once FreeTDS is upgraded to
-a release that contains them.
+FreeTDS 1.6 has the upstream data-only-locked (DOL) bulk copy support this
+project needs (DOL_BULK capability and row format, KEEP_NULLS, conversion errors
+reported in Sybase bulk copy); this patch fixes what it still gets wrong. None of
+these fixes are upstream yet; remove each one once FreeTDS has it.
 
 Each file this patch changes carries a notice saying so. Changes made on
-2026-11-11 (the drizzle-sybase git history dates each one).
+2026-11-11 and ported to 1.6.4 on 2026-12-14 (the drizzle-sybase git history
+dates each one).
 
-Upstream commits (https://github.com/FreeTDS/freetds):
-  e1133a1685  [DOL BULK] Add TDS_REQ_DOL_BULK to capabilities.
-  c431b958d2  [DOL BULK] Probe for datarows-lock on the table
-  6f65b6e1ba  [DOL BULK] Row data packet layout
-  4b0ff06729  [DOL BULK] Also support freebcp being invoked with database.owner.tablename
-  c78eb67371  [DOL BULK] Perform the locktype query before the columns query - hidden dependency
-  29de16d9c4  [DOL BULK] Documentation for sysstat2; warn about slow index for datarows-locked table
-  556003bb85  tds: Detect data rows locking looking to capabilities
-  797b63215a  bcp: (ASE) Correctly detect Datarows Locking for temporary tables
-  0f34ecbd52  bcp in: (ASE) Adjust row buffer size formula to allow for datarows-locked format
-  afc0b85cd8  freebcp: Implement -k (meaning -hKEEP_NULLS)            (libTDS part only)
-  5703d0b96b  tds: Do not ignore conversion errors in Sybase bulk copy (libTDS part only)
-  bce8b3791e  tds: Remove trailing zeroes from binary data in Sybase bulk copy (libTDS part only)
-
-Why drizzle-sybase needs them:
+Why drizzle-sybase needs DOL bulk copy, KEEP_NULLS and conversion errors:
   - Without the DOL_BULK capability and row format, ASE refuses a bulk copy into a
     data-only-locked (datarows) table: Msg 4845, "Client does not have the
     capability to bulk copy into the data-only locked table".
@@ -29,18 +17,15 @@ Why drizzle-sybase needs them:
     NULL instead of becoming the column default (bulkInsert's emptyAsNull).
   - A value that fails conversion must fail its row, not be sent as NULL/default.
 
-Adaptation to 1.5.17: c431b958d2's own int conversion is kept (master later
-switched to tds_try_get_int_col, which 1.5.17 does not have); otherwise the code
-is master's final form of each hunk, with these fixes master does not have yet
-(all checked against ASE 15.7):
+The fixes (all checked against ASE 15.7):
   - datapages-locked tables are data-only locked too, and take the same DOL
-    format; master only detects datarows (sysstat2 0x8000, not 0x4000), so a
+    format; 1.6.4 only detects datarows (sysstat2 0x8000, not 0x4000), so a
     copy into a datapages table fails with Msg 4837 (bad row length).
-  - With KEEP_NULLS, master skips reading the default values but still
+  - With KEEP_NULLS, 1.6.4 skips reading the default values but still
     substitutes them, as empty values: a NULL char column with a default gets a
     blank instead of NULL. Here a column is treated as having no default.
   - A #temp table lives in the session's temporary database, which on a server
-    with several (tempdb, tempdb_2, ...) is often not tempdb: master looks it up
+    with several (tempdb, tempdb_2, ...) is often not tempdb: 1.6.4 looks it up
     in tempdb..sysobjects, misses it, and sends the wrong row format (Msg 4837).
     Here its lock scheme is read with lockscheme(object_id, @@tempdbid).
   - The lock scheme probe looked the table up by bare name in sysobjects, which
@@ -48,7 +33,8 @@ is master's final form of each hunk, with these fixes master does not have yet
     in front of sysobjects); it now reads lockscheme() of exactly the target
     object, in its database. A failed probe, or an unknown lock scheme, fails
     the copy instead of being taken for an allpages table (the probe's own
-    statement errors are checked too).
+    statement errors are checked too). FreeTDS 1.6 ignored a failed probe
+    altogether (its result was not checked).
   - The row buffer was sized by a formula that did not bound what the row
     writer writes: in the DOL format it left out the 2-byte offset per variable
     column (100 varbinary(8) columns given 8 bytes each wrote 93 bytes past
@@ -61,9 +47,8 @@ is master's final form of each hunk, with these fixes master does not have yet
     byte: a row with more than 255 variable columns wrote past the array. It
     now fails instead (drizzle-sybase refuses such a table before starting).
   - Reading the column defaults ignored a failed allocation, leaving a default
-    size without its value (later copied from a NULL or stale buffer); and a
-    numeric column's buffer was used before its allocation was checked. Both
-    now fail the copy. A default of NULL is treated as no default.
+    size without its value (later copied from a NULL or stale buffer); it now
+    fails the copy. A default of NULL is treated as no default.
   - A NULL for a NOT NULL column without a default failed the row without a
     report when no default had been read; it is now reported (SYBEBCNN) as
     for any other column, so a failure without a report is never a refused
@@ -85,8 +70,17 @@ is master's final form of each hunk, with these fixes master does not have yet
     now refused, reported as SYBEBCOR. Open Client 15.7's bcp sends it in a
     wide row format, to a database with 'allow wide dol rows'; that format is
     not implemented here.
+  - FreeTDS 1.6 sends a bulk copy row frozen (tds_freeze), and when the
+    connection fails while it is sent, tds_freeze_close_len (MARS build, as
+    built here) writes to the packet tds_connection_put_packet has just freed,
+    and puts the packet still being written into the packet cache: dbclose()
+    then frees it twice ("double free or corruption", found with
+    AddressSanitizer when the connection is lost in the middle of a copy). It
+    now gives nothing back in that case. tds_bcp_send_record also ignored the
+    failure, counting the row as sent; it now fails the row.
 
 diff --git a/include/freetds/tds.h b/include/freetds/tds.h
+index 704d416..61ec6a8 100644
 --- a/include/freetds/tds.h
 +++ b/include/freetds/tds.h
 @@ -18,6 +18,12 @@
@@ -94,15 +88,15 @@ diff --git a/include/freetds/tds.h b/include/freetds/tds.h
   */
  
 +/*
-+ * Modified by the drizzle-sybase project, last on 2026-11-11.
-+ * The changes, and why, are listed in patches/freetds-1.5.17-sybase-bulk.patch
-+ * of drizzle-sybase; this file is otherwise FreeTDS 1.5.17's.
++ * Modified by the drizzle-sybase project, last on 2026-12-14.
++ * The changes, and why, are listed in patches/freetds-1.6.4-sybase-bulk.patch
++ * of drizzle-sybase; this file is otherwise FreeTDS 1.6.4's.
 + */
 +
  #ifndef _tdsguard_hfOrWb5znoUCWdBPoNQvqN_
  #define _tdsguard_hfOrWb5znoUCWdBPoNQvqN_
  
-@@ -274,6 +280,7 @@
+@@ -276,6 +282,7 @@ typedef enum {	TDSEOK    = TDS_SUCCESS,
  		TDSEOOB  = 20022, 
  		TDSECLOS = 20056,
  		TDSEUSCT = 20058, 
@@ -110,31 +104,24 @@ diff --git a/include/freetds/tds.h b/include/freetds/tds.h
  		TDSEUTDS = 20146, 
  		TDSEEUNR = 20185, 
  		TDSECAP  = 20203, 
-@@ -1700,6 +1707,7 @@
- 	TDS_INT direction;
- 	bool identity_insert_on;
- 	bool xfer_init;
-+	bool datarows_locking;
- 	TDS_INT bind_count;
- 	TDSRESULTINFO *bindinfo;
- 	TDS5COLINFO *sybase_colinfo;
 diff --git a/src/dblib/bcp.c b/src/dblib/bcp.c
+index b662bd2..1eef50d 100644
 --- a/src/dblib/bcp.c
 +++ b/src/dblib/bcp.c
-@@ -16,6 +16,12 @@
-  * License along with this library; if not, write to the
-  * Free Software Foundation, Inc., 59 Temple Place - Suite 330,
+@@ -18,6 +18,12 @@
   * Boston, MA 02111-1307, USA.
-+ */
-+
-+/*
-+ * Modified by the drizzle-sybase project, last on 2026-11-11.
-+ * The changes, and why, are listed in patches/freetds-1.5.17-sybase-bulk.patch
-+ * of drizzle-sybase; this file is otherwise FreeTDS 1.5.17's.
   */
  
++/*
++ * Modified by the drizzle-sybase project, last on 2026-12-14.
++ * The changes, and why, are listed in patches/freetds-1.6.4-sybase-bulk.patch
++ * of drizzle-sybase; this file is otherwise FreeTDS 1.6.4's.
++ */
++
  #include <config.h>
-@@ -2022,7 +2028,11 @@
+ 
+ #include <stdarg.h>
+@@ -2130,7 +2136,11 @@ bcp_batch(DBPROCESS * dbproc)
  	if (TDS_FAILED(tds_bcp_done(dbproc->tds_socket, &rows_copied)))
  		return -1;
  
@@ -148,6 +135,7 @@ diff --git a/src/dblib/bcp.c b/src/dblib/bcp.c
  	return rows_copied;
  }
 diff --git a/src/tds/bulk.c b/src/tds/bulk.c
+index 27c777e..671566a 100644
 --- a/src/tds/bulk.c
 +++ b/src/tds/bulk.c
 @@ -17,6 +17,12 @@
@@ -155,27 +143,18 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
   */
  
 +/*
-+ * Modified by the drizzle-sybase project, last on 2026-11-11.
-+ * The changes, and why, are listed in patches/freetds-1.5.17-sybase-bulk.patch
-+ * of drizzle-sybase; this file is otherwise FreeTDS 1.5.17's.
++ * Modified by the drizzle-sybase project, last on 2026-12-14.
++ * The changes, and why, are listed in patches/freetds-1.6.4-sybase-bulk.patch
++ * of drizzle-sybase; this file is otherwise FreeTDS 1.6.4's.
 + */
 +
  /**
   * \file
   * \brief Handle bulk copy
-@@ -46,6 +52,7 @@
- #include <freetds/convert.h>
- #include <freetds/utils/string.h>
- #include <freetds/replacements.h>
-+#include <freetds/enum_cap.h>
- 
- /** \cond HIDDEN_SYMBOLS */
- #ifndef MAX
-@@ -74,6 +81,14 @@
- 					 int offset, TDS_UCHAR *rowbuffer, int start, int *pncols);
+@@ -79,6 +85,13 @@ static int tds5_bcp_add_variable_columns(TDSBCPINFO *bcpinfo, tds_bcp_get_col_da
  static void tds_bcp_row_free(TDSRESULTINFO* result, unsigned char *row);
  static TDSRET tds5_process_insert_bulk_reply(TDSSOCKET * tds, TDSBCPINFO *bcpinfo);
-+static TDSRET probe_sap_locking(TDSSOCKET *tds, TDSBCPINFO *bcpinfo);
+ static TDSRET probe_sap_locking(TDSSOCKET *tds, TDSBCPINFO *bcpinfo);
 +
 +/** Whether the KEEP_NULLS hint (ASE bcp's --ignoredefaults) was given. */
 +static bool
@@ -186,63 +165,61 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
  static TDSRET tds5_get_col_data_or_dflt(tds_bcp_get_col_data get_col_data,
  					TDSBCPINFO * bulk, TDSCOLUMN * bcpcol, int offset, int colnum);
  
-@@ -97,6 +112,12 @@
- 
- 	/* FIXME don't leave state in processing state */
- 
-+	/* Check table locking type. Do this first, because the code in bcp_init() which
-+	 * calls us seems to depend on the information from the columns query still being
-+	 * active in the context.
-+	 */
+@@ -106,7 +119,7 @@ tds_bcp_init(TDSSOCKET *tds, TDSBCPINFO *bcpinfo)
+ 	 * calls us seems to depend on the information from the columns query still being
+ 	 * active in the context.
+ 	 */
+-	probe_sap_locking(tds, bcpinfo);
 +	TDS_PROPAGATE(probe_sap_locking(tds, bcpinfo));
-+
+ 
  	/* TODO quote tablename if needed */
  	if (bcpinfo->direction != TDS_BCP_QUERYOUT)
- 		fmt = "SET FMTONLY ON select * from %s SET FMTONLY OFF";
-@@ -177,6 +198,8 @@
- 
- 		if (is_numeric_type(curcol->column_type)) {
- 			curcol->bcp_column_data = tds_alloc_bcp_column_data(sizeof(TDS_NUMERIC));
-+			if (!curcol->bcp_column_data)
-+				goto cleanup;
- 			((TDS_NUMERIC *) curcol->bcp_column_data->data)->precision = curcol->column_prec;
- 			((TDS_NUMERIC *) curcol->bcp_column_data->data)->scale = curcol->column_scale;
- 		} else {
-@@ -218,6 +241,116 @@
+@@ -222,7 +235,7 @@ cleanup:
  }
  
  /**
-+ * Detect if table we're writing to uses 'datarows' lockmode.
-+ * \tds
-+ * \param bcpinfo BCP information already prepared
-+ * \return TDS_SUCCESS or TDS_FAIL.
-+ */
-+static TDSRET
-+probe_sap_locking(TDSSOCKET *tds, TDSBCPINFO *bcpinfo)
-+{
-+	TDSRET rc;
-+	unsigned int value;
-+	bool value_found;
-+	TDS_INT resulttype;
+- * Detect if table we're writing to uses 'datarows' lockmode.
++ * Detect if table we're writing to uses data-only locking (datarows or datapages).
+  * \tds
+  * \param bcpinfo BCP information already prepared
+  * \return TDS_SUCCESS or TDS_FAIL.
+@@ -234,7 +247,9 @@ probe_sap_locking(TDSSOCKET *tds, TDSBCPINFO *bcpinfo)
+ 	unsigned int value;
+ 	bool value_found;
+ 	TDS_INT resulttype;
+-	const char *full_tablename, *rdot, *tablename;
 +	int done_flags;
 +	bool failed;
 +	const char *full_tablename, *dot;
-+
-+	/* Only needed for inward data */
-+	if (bcpinfo->direction != TDS_BCP_IN)
-+		return TDS_SUCCESS;
-+
-+	/* Only needed for SAP ASE versions which support datarows-locking. */
-+	if (!TDS_IS_SYBASE(tds) || !tds_capability_has_req(tds->conn, TDS_REQ_DOL_BULK))
-+		return TDS_SUCCESS;
-+
+ 
+ 	/* Only needed for inward data */
+ 	if (bcpinfo->direction != TDS_BCP_IN)
+@@ -244,42 +259,53 @@ probe_sap_locking(TDSSOCKET *tds, TDSBCPINFO *bcpinfo)
+ 	if (!TDS_IS_SYBASE(tds) || !tds_capability_has_req(tds->conn, TDS_REQ_DOL_BULK))
+ 		return TDS_SUCCESS;
+ 
+-	/* A request to probe database.owner.tablename needs to check database.owner.sysobjects for tablename
+-	 * (it doesn't work to check sysobjects for database.owner.tablename) */
 +	/* The lock scheme of exactly the target object -- 1 for allpages, 2 for
-+	 * data-only locking (datapages or datarows), 0 if unknown: looked up by its full name (owner included), in its own
-+	 * database -- the named one for db.owner.table / db..table, the session's
-+	 * temporary database for a #temp table (on a server with several, not always
-+	 * tempdb), else the current one. A lookup by bare name in sysobjects could
-+	 * match another owner's table of the same name. */
-+	full_tablename = tds_dstr_cstr(&bcpinfo->tablename);
++	 * data-only locking (datapages or datarows), 0 if unknown: looked up by its
++	 * full name (owner included), in its own database -- the named one for
++	 * db.owner.table / db..table, the session's temporary database for a #temp
++	 * table (on a server with several, not always tempdb), else the current one.
++	 * A lookup by bare name in sysobjects could match another owner's table of
++	 * the same name, and sysstat2's datarows bit (0x8000) leaves out datapages
++	 * (0x4000), which takes the same data-only-locked row format. */
+ 	full_tablename = tds_dstr_cstr(&bcpinfo->tablename);
+-	rdot = strrchr(full_tablename, '.');
+-
+-	if (rdot != NULL)
+-		tablename = rdot + 1;
+-	else
+-		tablename = full_tablename;
+-
+-	/* Temporary tables attributes are stored differently */
+-	if (rdot == NULL && tablename[0] == '#') {
+-		rc = tds_submit_queryf(tds, "select sysstat2 from tempdb..sysobjects where id = object_id('tempdb..%s')",
+-				       tablename);
 +	dot = strchr(full_tablename, '.');
 +	if (full_tablename[0] == '#') {
 +		rc = tds_submit_queryf(tds, "select case lockscheme(object_id('%s'), @@tempdbid) "
@@ -252,110 +229,79 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
 +		rc = tds_submit_queryf(tds, "select case lockscheme(object_id('%s'), db_id('%.*s')) "
 +				       "when 'allpages' then 1 when 'datarows' then 2 when 'datapages' then 2 else 0 end",
 +				       full_tablename, (int) (dot - full_tablename), full_tablename);
-+	} else {
+ 	} else {
+-		rc = tds_submit_queryf(tds, "select sysstat2 from %.*ssysobjects where type='U' and name='%s'",
+-				       (int) (rdot ? (rdot - full_tablename + 1) : 0), full_tablename, tablename);
 +		rc = tds_submit_queryf(tds, "select case lockscheme(object_id('%s')) "
 +				       "when 'allpages' then 1 when 'datarows' then 2 when 'datapages' then 2 else 0 end",
 +				       full_tablename);
-+	}
-+	TDS_PROPAGATE(rc);
-+
-+	value = 0;
-+	value_found = false;
+ 	}
+ 	TDS_PROPAGATE(rc);
+ 
+ 	value = 0;
+ 	value_found = false;
 +	failed = false;
-+
+ 
+-	while ((rc = tds_process_tokens(tds, &resulttype, NULL, TDS_TOKEN_RESULTS)) == TDS_SUCCESS) {
 +	while ((rc = tds_process_tokens(tds, &resulttype, &done_flags, TDS_TOKEN_RESULTS)) == TDS_SUCCESS) {
-+		const unsigned int stop_mask = TDS_RETURN_DONE | TDS_RETURN_ROW;
-+
+ 		const unsigned int stop_mask = TDS_RETURN_DONE | TDS_RETURN_ROW;
+ 
 +		if (resulttype == TDS_DONE_RESULT && (done_flags & TDS_DONE_ERROR))
 +			failed = true;
-+		if (resulttype != TDS_ROW_RESULT)
-+			continue;
-+
-+		/* We must keep processing result tokens (even if we've found what we're looking for) so that the
-+		 * stream is ready for subsequent queries. */
+ 		if (resulttype != TDS_ROW_RESULT)
+ 			continue;
+ 
+ 		/* We must keep processing result tokens (even if we've found what we're looking for) so that the
+ 		 * stream is ready for subsequent queries. */
+-		while ((rc = tds_process_tokens(tds, &resulttype, NULL, stop_mask)) == TDS_SUCCESS) {
 +		while ((rc = tds_process_tokens(tds, &resulttype, &done_flags, stop_mask)) == TDS_SUCCESS) {
-+			TDSCOLUMN *col;
-+			TDS_SERVER_TYPE ctype;
-+			CONV_RESULT dres;
-+			TDS_INT res;
-+
+ 			TDS_INT res;
+ 
+-			if (resulttype != TDS_ROW_RESULT)
 +			if (resulttype != TDS_ROW_RESULT) {
 +				if (resulttype == TDS_DONE_RESULT && (done_flags & TDS_DONE_ERROR))
 +					failed = true;
-+				break;
+ 				break;
 +			}
-+
-+			/* Get INT4 from column 0 */
-+			if (!tds->current_results || tds->current_results->num_cols < 1)
-+				continue;
-+
-+			col = tds->current_results->columns[0];
-+			if (col->column_cur_size < 0)
-+				continue;
-+
-+			ctype = tds_get_conversion_type(col->column_type, col->column_size);
-+			res = tds_convert(tds_get_ctx(tds), ctype, col->column_data, col->column_cur_size, SYBINT4, &dres);
-+			if (res < 0)
-+				continue;
-+
-+			value = dres.i;
-+			value_found = true;
-+		}
-+	}
-+	if (TDS_FAILED(rc))
-+		return rc;
-+
+ 
+ 			/* Get INT4 from column 0 */
+ 			if (!tds->current_results || tds->current_results->num_cols < 1)
+@@ -294,25 +320,18 @@ probe_sap_locking(TDSSOCKET *tds, TDSBCPINFO *bcpinfo)
+ 	}
+ 	TDS_PROPAGATE(rc);
+ 
+-	/* No valid result - Treat this as meaning the feature is lacking; it could be an old Sybase version for example */
+-	if (!value_found) {
+-		tdsdump_log(TDS_DBG_INFO1, "[DOL BULK] No valid result returned by probe.\n");
+-		return TDS_SUCCESS;
 +	/* The row format depends on the answer: without a definite one (the probe
 +	 * failed, or the table's lock scheme is unknown), nothing is sent. Servers
 +	 * without data-only locking were left out above, by their capabilities. */
 +	if (failed || !value_found || (value != 1 && value != 2)) {
 +		tdsdump_log(TDS_DBG_ERROR, "[DOL BULK] No lock scheme found for '%s'.\n", full_tablename);
 +		return TDS_FAIL;
-+	}
-+
+ 	}
+ 
+-	/* Log and analyze result.
+-	 * Sysstat2 flag values:
+-	 *    https://infocenter.sybase.com/help/index.jsp?topic=/com.sybase.infocenter.help.ase.16.0/doc/html/title.html
+-	 * 0x08000 - datarows locked
+-	 * 0x20000 - clustered index present. (Not recommended for performance reasons to datarows-lock with clustered index) */
+-	tdsdump_log(TDS_DBG_INFO1, "%x = sysstat2 for '%s'", value, full_tablename);
+-
+-	if (0x8000 & value) {
 +	tdsdump_log(TDS_DBG_INFO1, "lock scheme %u for '%s'\n", value, full_tablename);
 +	if (value == 2) {
-+		bcpinfo->datarows_locking = true;
+ 		bcpinfo->datarows_locking = true;
+-		tdsdump_log(TDS_DBG_INFO1, "Table has datarows-locking; enabling DOL BULK format.\n");
+-
+-		if (0x20000 & value)
+-			tdsdump_log(TDS_DBG_WARN, "Table also has clustered index: bulk insert performance may be degraded.\n");
 +		tdsdump_log(TDS_DBG_INFO1, "Table has data-only locking; enabling DOL BULK format.\n");
-+	}
-+	return TDS_SUCCESS;
-+}
-+
-+/**
-  * Help to build query to be sent to server.
-  * Append column declaration to the query.
-  * Only for TDS 7.0+.
-@@ -406,21 +539,27 @@
- tds5_send_record(TDSSOCKET *tds, TDSBCPINFO *bcpinfo,
- 		 tds_bcp_get_col_data get_col_data, tds_bcp_null_error null_error, int offset)
- {
--	int row_pos;
-+	int row_pos = 0;
- 	int row_sz_pos;
- 	int blob_cols = 0;
-+	int var_cols_pos;
- 	int var_cols_written = 0;
- 	TDS_INT	 old_record_size = bcpinfo->bindinfo->row_size;
- 	unsigned char *record = bcpinfo->bindinfo->current_row;
- 	int i;
- 
- 	memset(record, '\0', old_record_size);	/* zero the rowbuffer */
-+
-+	/* SAP ASE Datarows-locked tables expect additional 4 blank bytes before everything else */
-+	if (bcpinfo->datarows_locking)
-+		row_pos += 4;
- 
- 	/*
- 	 * offset 0 = number of var columns
- 	 * offset 1 = row number.  zeroed (datasever assigns)
- 	 */
--	row_pos = 2;
-+	var_cols_pos = row_pos;
-+	row_pos += 2;
- 
- 	if ((row_pos = tds5_bcp_add_fixed_columns(bcpinfo, get_col_data, null_error, offset, record, row_pos)) < 0)
- 		return TDS_FAIL;
-@@ -430,13 +569,15 @@
+ 	}
+ 	return TDS_SUCCESS;
+ }
+@@ -700,6 +719,8 @@ tds5_send_record(TDSSOCKET *tds, TDSBCPINFO *bcpinfo, tds_bcp_get_col_data get_c
  	/* potential variable columns to write */
  
  	row_pos = tds5_bcp_add_variable_columns(bcpinfo, get_col_data, null_error, offset, record, row_pos, &var_cols_written);
@@ -364,15 +310,20 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
  	if (row_pos < 0)
  		return TDS_FAIL;
  
+@@ -752,9 +773,10 @@ tds_bcp_send_record(TDSSOCKET *tds, TDSBCPINFO *bcpinfo,
  
- 	if (var_cols_written) {
- 		TDS_PUT_UA2LE(&record[row_sz_pos], row_pos);
--		record[0] = var_cols_written;
-+		record[var_cols_pos] = var_cols_written;
- 	}
- 
- 	tdsdump_log(TDS_DBG_INFO1, "old_record_size = %d new size = %d \n", old_record_size, row_pos);
-@@ -625,7 +766,8 @@
+ 	if (TDS_SUCCEED(rc)) {
+ 		/* row will be completed by tds_bcp_send_blob_data */
+-		if (!bcpinfo->blob_pending)
++		/* the row is sent here: a failure to send it is the row's */
++		rc = tds_freeze_close(&row);
++		if (TDS_SUCCEED(rc) && !bcpinfo->blob_pending)
+ 			bcpinfo->rows_sent++;
+-		tds_freeze_close(&row);
+ 	} else {
+ 		bcpinfo->blob_pending = false;
+ 		tds_freeze_abort(&row);
+@@ -930,7 +952,8 @@ tds5_bcp_add_fixed_columns(TDSBCPINFO *bcpinfo, tds_bcp_get_col_data get_col_dat
   * \param start Where to begin copying data into the rowbuffer. 
   * \param pncols Address of output variable holding the count of columns added to the rowbuffer.  
   * 
@@ -382,24 +333,7 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
   */
  static int
  tds5_bcp_add_variable_columns(TDSBCPINFO *bcpinfo, tds_bcp_get_col_data get_col_data, tds_bcp_null_error null_error,
-@@ -704,7 +846,15 @@
- 				rowbuffer[row_pos] = ' ';
- 			} else {
- 				cpbytes = bcpcol->bcp_column_data->datalen > bcpcol->column_size ?
--				bcpcol->column_size : bcpcol->bcp_column_data->datalen;
-+					bcpcol->column_size : bcpcol->bcp_column_data->datalen;
-+				/*
-+				 * Sybase stores variable binary data without trailing
-+				 * zeroes (keeping at least a byte), do the same as
-+				 * a normal insert.
-+				 */
-+				if (is_binary_type(bcpcol->on_server.column_type))
-+					while (cpbytes > 1 && bcpcol->bcp_column_data->data[cpbytes - 1] == 0)
-+						--cpbytes;
- 				memcpy(&rowbuffer[row_pos], bcpcol->bcp_column_data->data, cpbytes);
- 				tds5_swap_data(bcpcol, &rowbuffer[row_pos]);
- 			}
-@@ -713,6 +863,10 @@
+@@ -1030,6 +1053,10 @@ tds5_bcp_add_variable_columns(TDSBCPINFO *bcpinfo, tds_bcp_get_col_data get_col_
  		}
  
  		row_pos += cpbytes;
@@ -410,30 +344,21 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
  		offsets[++ncols] = row_pos;
  		tdsdump_dump_buf(TDS_DBG_NETWORK, "BCP row buffer so far", rowbuffer,  row_pos);
  	}
-@@ -740,7 +894,7 @@
- 	while (ncols && offsets[ncols] == offsets[ncols-1])
- 		ncols--;	/* trailing NULL columns are not sent and are not included in the offset table */
+@@ -1084,13 +1111,25 @@ tds5_bcp_add_variable_columns(TDSBCPINFO *bcpinfo, tds_bcp_get_col_data get_col_
+ 	} else {		/* Datarows-locking */
+ 		unsigned int col;
  
--	if (ncols) {
-+	if (ncols && !bcpinfo->datarows_locking) {
- 		TDS_UCHAR *poff = rowbuffer + row_pos;
- 		unsigned int pfx_top = offsets[ncols] >> 8;
- 
-@@ -764,6 +918,29 @@
- 		for (i=0; i <= ncols; i++)
- 			*poff++ = offsets[ncols-i] & 0xFF;
- 		row_pos = (unsigned int)(poff - rowbuffer);
-+	} else {		/* Datarows-locking */
-+		unsigned int col;
-+
 +		/* An entry holds its offset in 13 bits (0x2000 is a flag): a column that starts past
 +		 * byte 8191 needs ASE 15.7's wide row format, which is not implemented. Refuse the
 +		 * row rather than send it with a wrong offset. */
 +		if (ncols && offsets[ncols - 1] > 0x1FFFu)
 +			return -2;
 +
-+		for (col = ncols; col-- > 0;) {
-+			/* The DOL BULK format has a much simpler row table -- it's just a 2-byte length for every
+ 		for (col = ncols; col-- > 0;) {
+ 			/* The DOL BULK format has a much simpler row table -- it's just a 2-byte length for every
+-			 * non-fixed column (does not have the extra "offset after the end" that the basic format has) */
+-			rowbuffer[row_pos++] = offsets[col] % 256u;
+-			rowbuffer[row_pos++] = offsets[col] / 256u;
 +			 * non-fixed column (does not have the extra "offset after the end" that the basic format has).
 +			 * A NULL column followed by a non-NULL one has no data of its own: ASE 16's bcp flags its
 +			 * entry with 0x2000, and ASE 16.1 refuses the row without the flag (Msg 4853). */
@@ -443,35 +368,33 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
 +				entry |= 0x2000u;
 +			rowbuffer[row_pos++] = entry % 256u;
 +			rowbuffer[row_pos++] = entry / 256u;
-+
+ 
+-			tdsdump_log(TDS_DBG_FUNC, "[DOL BULK offset table] col=%u offset=%u\n", col, offsets[col]);
 +			tdsdump_log(TDS_DBG_FUNC, "[DOL BULK offset table] col=%u offset=%u entry=0x%04x\n", col, offsets[col], entry);
-+		}
+ 		}
  	}
  
- 	tdsdump_log(TDS_DBG_FUNC, "%4d %8d %8d\n", i, ncols, row_pos);
-@@ -991,13 +1168,20 @@
+@@ -1344,7 +1383,7 @@ tds5_bulk_insert_column(const char *name)
  	return -1;
  }
  
 -static void
 +static TDSRET
- tds5_read_bulk_defaults(TDSRESULTINFO *res_info, TDSBCPINFO *bcpinfo)
+ tds5_read_bulk_defaults(TDSSOCKET *tds TDS_UNUSED, TDSRESULTINFO *res_info, TDSBCPINFO *bcpinfo)
  {
  	int i;
- 	TDS5COLINFO *syb_info = bcpinfo->sybase_colinfo;
- 	TDS5COLINFO *const syb_info_end = syb_info + bcpinfo->sybase_count;
- 
-+	/* testing of behaviour of --ignoredefaults in ASE BCP client appears
-+	 * to show it behaves exactly as if defaults did not exist. For example
-+	 * a null value or omitted value for a default non-null column will
-+	 * give an error, instead of using the default. */
+@@ -1355,8 +1394,8 @@ tds5_read_bulk_defaults(TDSSOCKET *tds TDS_UNUSED, TDSRESULTINFO *res_info, TDSB
+ 	 * to show it behaves exactly as if defaults did not exist. For example
+ 	 * a null value or omitted value for a default non-null column will
+ 	 * give an error, instead of using the default. */
+-	if (!tds_dstr_isempty(&bcpinfo->hint) && strstr(tds_dstr_cstr(&bcpinfo->hint), "KEEP_NULLS"))
+-		return;
 +	if (tds5_keep_nulls(bcpinfo))
 +		return TDS_SUCCESS;
-+
- 	for (i = 0; i < res_info->num_cols; ++i, ++syb_info) {
- 		TDSCOLUMN *col = res_info->columns[i];
- 		TDS_UCHAR *src = col->column_data;
-@@ -1010,17 +1194,27 @@
+ 
+ 	tdsdump_log(TDS_DBG_INFO1, "Reading default value row.\n");
+ 
+@@ -1372,7 +1411,7 @@ tds5_read_bulk_defaults(TDSSOCKET *tds TDS_UNUSED, TDSRESULTINFO *res_info, TDSB
  		for (;;) {
  			/* avoid overflows */
  			if (syb_info >= syb_info_end)
@@ -480,8 +403,9 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
  
  			if (syb_info->dflt)
  				break;
- 			++syb_info;
- 		}
+@@ -1384,10 +1423,20 @@ tds5_read_bulk_defaults(TDSSOCKET *tds TDS_UNUSED, TDSRESULTINFO *res_info, TDSB
+ 			tdsdump_col(tds_get_ctx(tds), col);
+ #endif
  
 +		/* A default of NULL is no default: a NULL stays NULL. */
 +		if (len < 0) {
@@ -502,25 +426,19 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
  }
  
  static TDSRET
-@@ -1073,7 +1267,9 @@
+@@ -1440,7 +1489,9 @@ tds5_process_insert_bulk_reply(TDSSOCKET * tds, TDSBCPINFO *bcpinfo)
  				continue;
  			if (!row_match) {
  				tds_extra_assert(res_info->num_cols == num_defs);
--				tds5_read_bulk_defaults(res_info, bcpinfo);
+-				tds5_read_bulk_defaults(tds, res_info, bcpinfo);
 +				/* Read on to the end of the reply either way. */
-+				if (TDS_FAILED(tds5_read_bulk_defaults(res_info, bcpinfo)))
++				if (TDS_FAILED(tds5_read_bulk_defaults(tds, res_info, bcpinfo)))
 +					ret = TDS_FAIL;
  				continue;
  			}
  			for (icol = 0; icol < BULKCOL_COUNT; ++icol) {
-@@ -1145,14 +1341,17 @@
- 	BCPCOLDATA *coldata;
- 
- 	ret = get_col_data(bulk, bcpcol, offset);
-+	/* errors must be reported, defaults are used only for NULL values */
-+	TDS_PROPAGATE(ret);
- 	coldata = bcpcol->bcp_column_data;
- 	if (coldata->is_null && bulk->sybase_colinfo != NULL && !is_blob_type(bcpcol->column_type)) {
+@@ -1522,10 +1573,11 @@ tds5_get_col_data_or_dflt(tds_bcp_get_col_data get_col_data, TDSBCPINFO *bulk, T
+ 	if (coldata->is_null && bulk->sybase_colinfo != NULL && !type_has_textptr(bcpcol->column_type)) {
  		const TDS5COLINFO *syb_info = &bulk->sybase_colinfo[colnum];
  
 -		if (!syb_info->dflt) {
@@ -532,9 +450,9 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
 -			if (!bcpcol->column_nullable)
 -				return TDS_FAIL;
  		} else {
- 			if (!TDS_RESIZE(coldata->data, syb_info->dflt_size))
+ 			if (!tds_reserve_bcp_column_data(coldata, syb_info->dflt_size))
  				return TDS_FAIL;
-@@ -1186,7 +1385,6 @@
+@@ -1559,7 +1611,6 @@ tds_bcp_start_copy_in(TDSSOCKET *tds, TDSBCPINFO *bcpinfo)
  {
  	TDSCOLUMN *bcpcol;
  	int i;
@@ -542,14 +460,11 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
  	int variable_col_len_tot  = 0;
  	int column_bcp_data_size  = 0;
  	int bcp_record_size       = 0;
-@@ -1203,52 +1401,41 @@
- 		return rc;
- 	}
- 
--	/* 
--	 * Work out the number of "variable" columns.  These are either nullable or of 
--	 * varying length type e.g. varchar.   
-+	/*
+@@ -1580,50 +1631,40 @@ tds_bcp_start_copy_in(TDSSOCKET *tds, TDSBCPINFO *bcpinfo)
+ 	 * TDS5 BCP is coded to pack all columns into an internal buffer and then
+ 	 * send the buffer (as opposed to TDS7 BCP which just calls wire put functions
+ 	 * for each column). So we have to work out how big a buffer to allocate.
++	 *
 +	 * Size the row buffer for the largest row tds5_send_record can write, in
 +	 * either format, whichever columns the server makes fixed or variable:
 +	 *   [4 DOL bytes] 2 (count, row number) | fixed data | 2 (row length) |
@@ -574,7 +489,7 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
 -			 */
 -
 +			/* the most this column's value can take in the row */
- 			if (is_blob_type(bcpcol->on_server.column_type))
+ 			if (type_has_textptr(bcpcol->on_server.column_type))
 -				column_bcp_data_size  = 16;
 +				column_bcp_data_size = 16;
  			else if (is_numeric_type(bcpcol->on_server.column_type))
@@ -582,7 +497,7 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
 +				column_bcp_data_size = tds_numeric_bytes_per_prec[MAXPRECISION];
  			else
 -				column_bcp_data_size  = bcpcol->column_size;
-+				column_bcp_data_size = MAX(bcpcol->column_size, bcpcol->on_server.column_size);
++				column_bcp_data_size = TDS_MAX(bcpcol->column_size, bcpcol->on_server.column_size);
 +			if (column_bcp_data_size < 1)
 +				column_bcp_data_size = 1;	/* an empty char is sent as a space */
  
@@ -601,43 +516,50 @@ diff --git a/src/tds/bulk.c b/src/tds/bulk.c
 +			var_cols++;
  		}
  
--		/* this formula taken from sybase manual... */
-+		row_end = (bcpinfo->datarows_locking ? 4 : 0) + 2 + variable_col_len_tot + 2;
-+		bcp_record_size = row_end +
-+			(bcpinfo->datarows_locking ? 2 * var_cols : 1 + (row_end >> 8) + var_cols + 1);
- 
+-		/* this formula taken from sybase manual...
+-		 * (with extra 4 bytes possibly for datarows locked) */
+-
 -		bcp_record_size =  	4 +
+-							(bcpinfo->datarows_locking ? 4 : 0) +
 -							fixed_col_len_tot +
 -							variable_col_len_tot +
 -							( (int)(variable_col_len_tot / 256 ) + 1 ) +
 -							(var_cols + 1) +
 -							2;
--
++		row_end = (bcpinfo->datarows_locking ? 4 : 0) + 2 + variable_col_len_tot + 2;
++		bcp_record_size = row_end +
++			(bcpinfo->datarows_locking ? 2 * var_cols : 1 + (row_end >> 8) + var_cols + 1);
+ 
  		tdsdump_log(TDS_DBG_FUNC, "current_record_size = %d\n", bcpinfo->bindinfo->row_size);
  		tdsdump_log(TDS_DBG_FUNC, "bcp_record_size     = %d\n", bcp_record_size);
- 
-diff --git a/src/tds/mem.c b/src/tds/mem.c
---- a/src/tds/mem.c
-+++ b/src/tds/mem.c
-@@ -16,6 +16,12 @@
-  * License along with this library; if not, write to the
-  * Free Software Foundation, Inc., 59 Temple Place - Suite 330,
+diff --git a/src/tds/packet.c b/src/tds/packet.c
+index 207e9e7..30171a9 100644
+--- a/src/tds/packet.c
++++ b/src/tds/packet.c
+@@ -17,6 +17,12 @@
   * Boston, MA 02111-1307, USA.
-+ */
-+
-+/*
-+ * Modified by the drizzle-sybase project, last on 2026-11-11.
-+ * The changes, and why, are listed in patches/freetds-1.5.17-sybase-bulk.patch
-+ * of drizzle-sybase; this file is otherwise FreeTDS 1.5.17's.
   */
  
++/*
++ * Modified by the drizzle-sybase project, last on 2026-12-14.
++ * The changes, and why, are listed in patches/freetds-1.6.4-sybase-bulk.patch
++ * of drizzle-sybase; this file is otherwise FreeTDS 1.6.4's.
++ */
++
  #include <config.h>
-@@ -775,7 +781,7 @@
- 	REQ(i,CSR_PREV) REQ(i,CSR_FIRST) REQ(i,CSR_LAST) REQ(i,CSR_ABS) REQ(i,CSR_REL) \
- 	REQ(i,CSR_MULTI) REQ(i,CON_INBAND) REQ(i,PROTO_TEXT) REQ(i,PROTO_BULK) \
- 	REQ(i,DATA_SENSITIVITY) REQ(i,DATA_BOUNDARY) REQ(i,PROTO_DYNPROC) REQ(i,DATA_FLTN) \
--	REQ(i,DATA_BITN) REQ(i,DATA_INT8) REQ(i,WIDETABLE) \
-+	REQ(i,DATA_BITN) REQ(i,DATA_INT8) REQ(i,DOL_BULK) REQ(i,WIDETABLE) \
- 	REQ(i,DATA_UINT2) REQ(i,DATA_UINT4) REQ(i,DATA_UINT8) REQ(i,DATA_UINTN) REQ(i,LARGEIDENT) \
- 	REQ(i,SRVPKTSIZE) REQ(i,DATA_DATE) REQ(i,DATA_TIME) REQ(i,DATA_BIGTIME) REQ(i,DATA_BIGDATETIME)
- #define REQ(i,n) |(((TDS_REQ_ ## n / 8) == i)?(1<<(TDS_REQ_ ## n & 7)):0)
+ 
+ #include <stdarg.h>
+@@ -1086,6 +1092,13 @@ tds_freeze_close_len(TDSFREEZE *freeze, int32_t size)
+ 		last_pkt_sent = pkt;
+ #endif
+ 		if (TDS_UNLIKELY(TDS_FAILED(rc))) {
++#if ENABLE_ODBC_MARS
++			/* pkt is gone (tds_connection_put_packet owns it, freed on
++			 * failure): when next is the packet still being written there is
++			 * nothing to give back, and pkt must not be touched. */
++			if (!next->next)
++				return rc;
++#endif
+ 			while (next->next) {
+ 				pkt = next;
+ 				next = pkt->next;

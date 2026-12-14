@@ -380,8 +380,8 @@ describe("bulk copy and result sets", () => {
       expectTypeOf(conn).toHaveProperty("bulkInsert");
     });
     await db.transaction(async tx => {
-      // @ts-expect-error -- a copy commits its batches: not inside a transaction
-      void tx.bulkInsert;
+      // A copy commits its batches: not inside a transaction.
+      expectTypeOf(tx).not.toHaveProperty("bulkInsert");
     });
   });
 

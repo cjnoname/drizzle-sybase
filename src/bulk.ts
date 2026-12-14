@@ -235,9 +235,11 @@ export const validateBulkInsertOptions = (options: SybaseBulkInsertOptions): voi
     throw new TypeError("bulkInsert: columns must be a non-empty array of column names");
   }
   const rows: unknown = options.rows;
-  if (
-    !(typeof rows === "string" || rows instanceof Uint8Array || iterationOf(rows) !== undefined)
-  ) {
+  if (!(
+    typeof rows === "string" ||
+    rows instanceof Uint8Array ||
+    iterationOf(rows) !== undefined
+  )) {
     throw new TypeError(
       "bulkInsert: rows must be TSV (a string or Buffer), or an iterable of rows or TSV pieces"
     );

@@ -3533,9 +3533,10 @@ static napi_value fn_query(napi_env env, napi_callback_info info) {
 // connection for the whole copy.
 //
 // What FreeTDS does and does not do here shapes this code:
-//   - It cuts a value longer than its column to the column's size, silently.
-//     So every value is checked here first: nothing is truncated, an over-long
-//     value rejects its row.
+//   - It cuts a value longer than its column to the column's size, and still
+//     sends the row (reporting SYBEBCOR only as a warning). So every value is
+//     checked here first: nothing is truncated, an over-long value rejects its
+//     row.
 //   - It does not convert text: on TDS 5.0 a row goes to the server as the
 //     server's own row image. Text is encoded here — to Latin-1 for an iso_1
 //     server — and a character the server's character set cannot hold rejects

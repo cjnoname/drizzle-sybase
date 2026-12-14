@@ -95,13 +95,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          curl -fsSL https://www.freetds.org/files/stable/freetds-1.5.17.tar.gz -o freetds.tar.gz
+          curl -fsSL https://www.freetds.org/files/stable/freetds-1.6.4.tar.gz -o freetds.tar.gz
           # As in scripts/build.sh: refuse a tarball that is not the known one.
-          echo "8d154ce458d1825a8625b0ef1c3288afecfc32b3a09015a5ece4fbdf8aafd144  freetds.tar.gz" | sha256sum -c -
+          echo "eca991ee36bc4e514880c0fd4d0042acf522248a630bd8643f4b2dfa06fc1c66  freetds.tar.gz" | sha256sum -c -
           tar xzf freetds.tar.gz
           # Same patches as scripts/build.sh applies on the other platforms.
-          for p in patches/freetds-1.5.17-*.patch; do
-            patch -d freetds-1.5.17 -p1 --forward < "$p"
+          for p in patches/freetds-1.6.4-*.patch; do
+            patch -d freetds-1.6.4 -p1 --forward < "$p"
           done
 
       - name: Build FreeTDS (windows)
@@ -109,7 +109,7 @@ jobs:
         shell: cmd
         run: |
           set ROOT_DIR=%CD%
-          cd freetds-1.5.17
+          cd freetds-1.6.4
           cmake -B build -G "Ninja" ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_INSTALL_PREFIX="%ROOT_DIR%\deps\freetds" ^
