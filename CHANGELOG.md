@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.2.0](https://github.com/cjnoname/drizzle-sybase/compare/v5.1.2...v5.2.0) (2026-12-14)
+
+
+### Features
+
+* Upgrade bundled FreeTDS to 1.6.4 and dependencies to latest ([fc062f6](https://github.com/cjnoname/drizzle-sybase/commit/fc062f6e05e2790d054efb8126416f60ac270f48))
+
 ## [5.1.2](https://github.com/cjnoname/drizzle-sybase/compare/v5.1.1...v5.1.2) (2026-11-16)
 
 
