@@ -261,6 +261,7 @@ try {
     err.cause; // SybaseQueryError (e.g. Msg 2601 duplicate key), SybaseTimeoutError, ...
     err.kind; // "refused" | "source" | "server" | "connection" | "timeout"
     err.retryable; // true for a lost connection, a timeout, a deadlock or a failed lock wait; never for refused rows
+    err.settled; // the server is done with the copy: the table now shows what it left (see below)
   }
 }
 ```
@@ -278,6 +279,18 @@ is committing a batch: the answer never arrives, and the error reports those
 rows as `rowsInDoubt` instead of guessing — every row of that batch handed to
 the server, so an upper bound (rows it would have refused under `maxErrors` are
 in it too). Only then does the caller have to look.
+
+**Look only once it is `settled`.** A copy that gave up its connection rejects only once the server
+has ended that connection's session, or `settleTimeoutMs` (default 60 s, on top of
+`hardTimeoutMs`) has passed. The server finishes the command it is in — loading or committing the
+last batch, which under a slow disk can take minutes — before it notices the connection is gone,
+and until then the table does not show the copy's rows: counting them at once can find none of a
+batch that is about to commit, and sending the copy again races the abandoned one (its rows meet
+the new ones as duplicate keys, or the other way round). The connection's session (`spid` and
+`kpid`, read from `master..sysprocesses` before its first copy) is looked for on a connection of
+its own, every 500 ms. `err.settled` says whether the server is done: true — or the connection was
+kept — and the table holds all it ever will of the copy; false (the session outlived the wait, or
+could not be looked for) and what the copy left is not known yet.
 
 **Bulk copy is not an `insert`: CHECK constraints, foreign keys, rules and
 triggers are not applied.** This is ASE's bulk copy itself — the `bcp` utility

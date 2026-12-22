@@ -326,6 +326,22 @@ const warnOnTimeZoneMismatch = (config: SybaseConnectionConfig, serverOffset: nu
   }
 };
 
+/** A server session: `spid` and `kpid` together, since a `spid` is reused once its session ends. */
+interface ServerSession {
+  generation: number;
+  spid: number;
+  kpid: number;
+}
+
+/** Default `settleTimeoutMs` of a bulk copy. */
+const DEFAULT_SETTLE_TIMEOUT_MS = 60_000;
+
+/** How often a failed copy looks whether the server has ended its session. */
+const SETTLE_POLL_MS = 500;
+
+/** Hard timeout of reading a connection's server session. */
+const SESSION_QUERY_HARD_MS = 30_000;
+
 /**
  * A single Sybase connection wrapping the native FreeTDS handle.
  *
@@ -334,6 +350,8 @@ const warnOnTimeZoneMismatch = (config: SybaseConnectionConfig, serverOffset: nu
  */
 export class SybaseConnection {
   private handle: unknown = null;
+  /** The server session of the current handle, once a copy has read it. */
+  private serverSession: ServerSession | undefined;
   private closed = false;
   /**
    * Bumped whenever the handle is given up (closed or replaced). A call belongs
@@ -589,6 +607,14 @@ export class SybaseConnection {
       });
     }
     const { timeoutS, hardMs } = this.timeoutsFor(options);
+    // Before the copy's deadline starts: what a failed copy waits for (settleAbandonedCopy).
+    const session = await this.serverSessionOf(generation, handle, timeoutS);
+    if (handle !== this.handle || this.closed) {
+      throw new SybaseConnectionError("Connection is closed", {
+        host: this.config.host,
+        port: this.config.port
+      });
+    }
     // On the monotonic clock: a wall-clock step must not stretch or cut it.
     const deadline = performance.now() + hardMs;
     const deadlineError = () =>
@@ -658,10 +684,127 @@ export class SybaseConnection {
       if (!(err instanceof SybaseBulkCopyError) || err.connectionDead) {
         this.closeHandle(handle);
       }
+      clearTimeout(timer);
+      if (err instanceof SybaseBulkCopyError && err.connectionDead) {
+        throw await this.settleAbandonedCopy(
+          err,
+          session,
+          options.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS
+        );
+      }
       throw err;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * The server session this connection is, read once per connection before its first copy: `spid`
+   * and `kpid` together, since a server reuses a `spid` once its session has ended. Undefined when it
+   * cannot be read; a failure that leaves the connection unusable closes it.
+   */
+  private async serverSessionOf(
+    generation: number,
+    handle: unknown,
+    timeoutS: number
+  ): Promise<ServerSession | undefined> {
+    if (this.serverSession?.generation === generation) {
+      return this.serverSession;
+    }
+    try {
+      const { rows } = (await native.query(
+        handle,
+        "select spid, kpid from master..sysprocesses where spid = @@spid",
+        { timeoutSeconds: Math.min(timeoutS, 30), hardTimeoutMs: SESSION_QUERY_HARD_MS }
+      )) as unknown as QueryResult;
+      const spid = readServerInt(rows, "spid");
+      const kpid = readServerInt(rows, "kpid");
+      if (spid === undefined || kpid === undefined) {
+        return undefined;
+      }
+      this.serverSession = { generation, spid, kpid };
+      return this.serverSession;
+    } catch (err: any) {
+      if (err?.hardTimeout || err?.connectionDead) {
+        this.closeHandle(handle);
+      }
+      return undefined;
+    }
+  }
+
+  /**
+   * `err`, once the server has ended `session` — the session of the connection the copy gave up —
+   * or `waitMs` has passed: {@link SybaseBulkCopyError.settled} says which. Until the session ends
+   * the server may still be loading or committing the copy's last batch, so its table does not yet
+   * show what the copy left. Looked for on a connection of its own.
+   */
+  private async settleAbandonedCopy(
+    err: SybaseBulkCopyError,
+    session: ServerSession | undefined,
+    waitMs: number
+  ): Promise<SybaseBulkCopyError> {
+    const started = performance.now();
+    const outcome = await (async (): Promise<{ settled: boolean; note: string }> => {
+      if (!session) {
+        return {
+          settled: false,
+          note: "Its server session was not known, so whether the server is done with it is not either"
+        };
+      }
+      const left = () => waitMs - (performance.now() - started);
+      const pending = {
+        settled: false,
+        note: `The server had not ended its session (spid ${session.spid}) after ${waitMs} ms: what it left is not known yet`
+      };
+      if (left() <= 0) {
+        return pending;
+      }
+      const probe = new SybaseConnection({
+        ...this.config,
+        timeout: Math.max(1, Math.min(this.config.timeout ?? 30, Math.ceil(left() / 1000))),
+        warnOnTimeZoneMismatch: false
+      });
+      try {
+        await probe.connect();
+        for (;;) {
+          const { rows } = await probe.query(
+            `select count(*) as n from master..sysprocesses where spid = ${session.spid} and kpid = ${session.kpid}`,
+            {
+              timeoutSeconds: Math.max(1, Math.min(30, Math.ceil(left() / 1000))),
+              hardTimeoutMs: Math.max(1000, Math.ceil(left()))
+            }
+          );
+          if (readServerInt(rows, "n") === 0) {
+            const ms = Math.round(performance.now() - started);
+            return { settled: true, note: `The server ended its session ${ms} ms later` };
+          }
+          if (left() < SETTLE_POLL_MS) {
+            return pending;
+          }
+          await new Promise(resolve => setTimeout(resolve, SETTLE_POLL_MS));
+        }
+      } catch (probeErr) {
+        return {
+          settled: false,
+          note: `Looking for its server session (spid ${session.spid}) failed (${messageOf(probeErr)}): what it left is not known yet`
+        };
+      } finally {
+        probe.close();
+      }
+    })();
+    return new SybaseBulkCopyError(`${err.message} ${outcome.note}.`, {
+      rowsCommitted: err.rowsCommitted,
+      rowsInDoubt: err.rowsInDoubt,
+      batches: err.batches,
+      rejected: err.rejected,
+      rejectedCount: err.rejectedCount,
+      row: err.row,
+      column: err.column,
+      connectionDead: err.connectionDead,
+      kind: err.kind,
+      cause: err.cause,
+      settled: outcome.settled
+    });
   }
 
   /**

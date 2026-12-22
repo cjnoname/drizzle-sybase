@@ -30,7 +30,11 @@ const stub = vi.hoisted(() => ({
   /** Makes bulkBegin reject with this. */
   beginError: undefined as unknown,
   /** Events in order, to check what happened before what. */
-  events: [] as string[]
+  events: [] as string[],
+  /** The connection's server session as `master..sysprocesses` gives it; a string makes it fail. */
+  session: [{ spid: 42, kpid: 7 }] as Record<string, unknown>[] | string,
+  /** Times the abandoned session is still seen before it is gone (Infinity: never gone). */
+  sessionLingers: 0
 }));
 
 const decode = (chunk: Record<string, any>): Pick<SentChunk, "rows" | "tsv"> => {
@@ -74,6 +78,23 @@ vi.mock("../native/index.js", () => {
       query: async (_handle: object, sql: string) => {
         stub.queries.push(sql);
         stub.events.push(`query ${sql.slice(0, 30)}`);
+        if (sql.includes("where spid = @@spid")) {
+          if (typeof stub.session === "string") {
+            throw Object.assign(new Error(stub.session), { connectionDead: false });
+          }
+          return { rows: stub.session, columns: [], columnTypes: [], rowCount: 1, affectedRows: 0 };
+        }
+        if (sql.includes("count(*) as n from master..sysprocesses")) {
+          const live = stub.sessionLingers > 0 ? 1 : 0;
+          stub.sessionLingers--;
+          return {
+            rows: [{ n: live }],
+            columns: [],
+            columnTypes: [],
+            rowCount: 1,
+            affectedRows: 0
+          };
+        }
         const rows = sql.includes("@@isolation as iso")
           ? [{ iso: 1 }]
           : sql.includes("@@trancount as tc")
@@ -182,6 +203,8 @@ afterEach(() => {
   stub.events.length = 0;
   stub.onSend = undefined;
   stub.beginError = undefined;
+  stub.session = [{ spid: 42, kpid: 7 }];
+  stub.sessionLingers = 0;
 });
 
 describe("bulkInsert: value rows", () => {
@@ -1217,6 +1240,106 @@ describe("bulkInsert: reading and the deadline", () => {
   });
 });
 
+describe("bulkInsert: a failed copy settles before it rejects", () => {
+  /** A copy whose one batch timed out while it committed: its rows in doubt. */
+  const timedOutCommit = async (extra: Record<string, unknown> = {}) => {
+    twoColumns();
+    stub.onSend = () => {
+      throw nativeError("Bulk copy exceeded hard timeout", {
+        rowsSent: 2,
+        outcome: "unknown",
+        hardTimeout: true
+      });
+    };
+    const conn = await connected();
+    const err = (await conn
+      .bulkInsert({
+        table: "t",
+        rows: [
+          [1, "a"],
+          [2, "b"]
+        ],
+        ...extra
+      })
+      .catch((e: unknown) => e)) as SybaseBulkCopyError;
+    expect(err).toBeInstanceOf(SybaseBulkCopyError);
+    expect(err.rowsInDoubt).toBe(2);
+    return { conn, err };
+  };
+  const probes = () =>
+    stub.queries.filter(sql => sql.includes("count(*) as n from master..sysprocesses"));
+
+  it("waits for the server to end the abandoned session, on a connection of its own", async () => {
+    stub.sessionLingers = 2;
+    const { conn, err } = await timedOutCommit();
+    expect(err.settled).toBe(true);
+    expect(err.message).toMatch(/The server ended its session \d+ ms later\.$/);
+    expect(probes()).toEqual(
+      Array(3).fill("select count(*) as n from master..sysprocesses where spid = 42 and kpid = 7")
+    );
+    // Read on the copy's connection before the copy; looked for after it on another, now closed.
+    expect(stub.events.indexOf("query select spid, kpid from master..")).toBeLessThan(
+      stub.events.indexOf("begin")
+    );
+    expect(conn.isConnected).toBe(false);
+    expect(stub.opened.size).toBe(0);
+    // As it was in every other way.
+    expect([err.kind, err.retryable, err.connectionDead]).toEqual(["timeout", true, true]);
+    expect(err.cause).toBeInstanceOf(SybaseTimeoutError);
+  });
+
+  it("is not settled when the session outlives settleTimeoutMs", async () => {
+    stub.sessionLingers = Infinity;
+    const { err } = await timedOutCommit({ settleTimeoutMs: 1_200 });
+    expect(err.settled).toBe(false);
+    expect(err.message).toMatch(
+      /The server had not ended its session \(spid 42\) after 1200 ms: what it left is not known yet\.$/
+    );
+    expect(probes().length).toBeGreaterThanOrEqual(2);
+    expect(stub.opened.size).toBe(0);
+  });
+
+  it("is not settled when its session could not be read", async () => {
+    stub.session = "Msg 10330: SELECT permission denied on object sysprocesses";
+    const { err } = await timedOutCommit();
+    expect(err.settled).toBe(false);
+    expect(err.message).toMatch(/Its server session was not known/);
+    expect(probes()).toHaveLength(0);
+  });
+
+  it("does not wait with settleTimeoutMs 0", async () => {
+    const { err } = await timedOutCommit({ settleTimeoutMs: 0 });
+    expect(err.settled).toBe(false);
+    expect(probes()).toHaveLength(0);
+  });
+
+  it("is settled at once when the connection was kept", async () => {
+    twoColumns();
+    stub.beginError = Object.assign(new Error("Table t has no column 'nope'"), { reusable: true });
+    const conn = await connected();
+    const err = (await conn
+      .bulkInsert({ table: "t", columns: ["nope"], rows: [] })
+      .catch((e: unknown) => e)) as SybaseBulkCopyError;
+    expect([err.connectionDead, err.settled]).toEqual([false, true]);
+    expect(probes()).toHaveLength(0);
+  });
+
+  it("reads a connection's session once", async () => {
+    twoColumns();
+    const conn = await connected();
+    await conn.bulkInsert({ table: "t", rows: [[1, "a"]] });
+    await conn.bulkInsert({ table: "t", rows: [[2, "b"]] });
+    expect(stub.queries.filter(sql => sql.includes("where spid = @@spid"))).toHaveLength(1);
+  });
+
+  it("refuses a negative settleTimeoutMs", async () => {
+    const conn = await connected();
+    await expect(
+      conn.bulkInsert({ table: "t", rows: [[1, "a"]], settleTimeoutMs: -1 })
+    ).rejects.toThrow(/settleTimeoutMs/);
+  });
+});
+
 describe("bulkInsert: failures", () => {
   it("reports exactly the batches committed before a batch the server refused", async () => {
     twoColumns();
@@ -1235,7 +1358,7 @@ describe("bulkInsert: failures", () => {
       .catch((e: unknown) => e)) as SybaseBulkCopyError;
     expect(err).toBeInstanceOf(SybaseBulkCopyError);
     expect(err.message).toMatch(
-      /duplicate key row\. 2 rows were committed by 1 earlier batch; nothing else was\.$/
+      /duplicate key row\. 2 rows were committed by 1 earlier batch; nothing else was\. The server ended its session \d+ ms later\.$/
     );
     expect(err.rowsCommitted).toBe(2);
     expect(err.rowsInDoubt).toBe(0);
@@ -1433,7 +1556,9 @@ describe("bulkInsert: failures", () => {
     release();
     const err = (await copying) as SybaseBulkCopyError;
     expect(err.message).toMatch(/reading the rows failed: source broke/);
-    expect(stub.events.slice(-2)).toEqual(["send 10000 commit 0", "close"]);
+    // Closed once the send is back (the settling's own connection opens after).
+    const sent = stub.events.lastIndexOf("send 10000 commit 0");
+    expect(stub.events.slice(sent, sent + 2)).toEqual(["send 10000 commit 0", "close"]);
   });
 
   it("refuses other statements on the connection until the copy is over", async () => {

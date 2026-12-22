@@ -221,7 +221,9 @@ export interface SybaseBulkRejectedRow {
  * batch that was open when it failed is rolled back, except in one case: when
  * the connection was lost (or the deadline passed) while the server was
  * committing it, the answer never arrived, and {@link rowsInDoubt} rows may or
- * may not have been committed. Only then does the caller have to look.
+ * may not have been committed. Only then does the caller have to look — once
+ * {@link settled}: a copy that gave up its connection rejects once the server has
+ * ended that session (or `settleTimeoutMs` passed), so the table shows what it left.
  *
  * {@link cause} holds the underlying error: a `SybaseTimeoutError` for a
  * timeout, a `SybaseConnectionError` for a lost connection, a
@@ -296,6 +298,17 @@ export class SybaseBulkCopyError extends SybaseError {
   /** Column the copy failed on, when it failed on a value. */
   readonly column?: string;
 
+  /**
+   * Whether the server is done with the copy, so the table now holds all it ever will of it: the
+   * connection was kept (nothing of the copy is still running), or it was given up and the server
+   * was then seen to end its session (`settleTimeoutMs`). Only then does counting the copy's rows in
+   * the table tell what {@link rowsInDoubt} did — and only then is a repeat of the copy not racing
+   * the abandoned one. False when that session was still there when the wait ended, or could not be
+   * looked for: what the copy left is then not known yet, rows that are not in the table may still
+   * be committed, and a repeat may meet the abandoned copy's rows.
+   */
+  readonly settled: boolean;
+
   constructor(
     message: string,
     details: {
@@ -310,6 +323,8 @@ export class SybaseBulkCopyError extends SybaseError {
       connectionDead: boolean;
       kind: SybaseBulkFailureKind;
       cause?: unknown;
+      /** Default: whether the connection was kept (`!connectionDead`). */
+      settled?: boolean;
     }
   ) {
     super(message, details.connectionDead);
@@ -327,6 +342,7 @@ export class SybaseBulkCopyError extends SybaseError {
     this.rejectedCount = details.rejectedCount ?? details.rejected.length;
     this.row = details.row;
     this.column = details.column;
+    this.settled = details.settled ?? !details.connectionDead;
     if (details.cause !== undefined) {
       Object.defineProperty(this, "cause", {
         value: details.cause,
