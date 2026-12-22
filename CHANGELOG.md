@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.2.1](https://github.com/cjnoname/drizzle-sybase/compare/v5.2.0...v5.2.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **bulk:** Reject a copy that gave up its connection only once the server has ended its session ([7aebbe2](https://github.com/cjnoname/drizzle-sybase/commit/7aebbe2a8caf5830111ce8d0a9ea94f3cbca713a))
+* **bulk:** Reject a copy that gave up its connection only once the server has ended its session ([1acaf5f](https://github.com/cjnoname/drizzle-sybase/commit/1acaf5f2930c8932c9106913ef01421c468526be))
+
+
+### Code Refactoring
+
+* **bulk:** Settle on the session's @[@spid](https://github.com/spid) read at login; no retry while a batch in doubt may commit ([7a31597](https://github.com/cjnoname/drizzle-sybase/commit/7a315977d1bf7eeb16aadb08392c967a8ab88eb9))
+
 ## [5.2.0](https://github.com/cjnoname/drizzle-sybase/compare/v5.1.2...v5.2.0) (2026-12-14)
 
 
