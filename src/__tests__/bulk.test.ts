@@ -31,8 +31,9 @@ const stub = vi.hoisted(() => ({
   beginError: undefined as unknown,
   /** Events in order, to check what happened before what. */
   events: [] as string[],
-  /** The connection's server session as `master..sysprocesses` gives it; a string makes it fail. */
-  session: [{ spid: 42, kpid: 7 }] as Record<string, unknown>[] | string,
+  /** The connection's `@@spid` (undefined: not read); a string makes looking for it fail. */
+  spid: 42 as number | undefined,
+  probeError: undefined as string | undefined,
   /** Times the abandoned session is still seen before it is gone (Infinity: never gone). */
   sessionLingers: 0
 }));
@@ -78,13 +79,10 @@ vi.mock("../native/index.js", () => {
       query: async (_handle: object, sql: string) => {
         stub.queries.push(sql);
         stub.events.push(`query ${sql.slice(0, 30)}`);
-        if (sql.includes("where spid = @@spid")) {
-          if (typeof stub.session === "string") {
-            throw Object.assign(new Error(stub.session), { connectionDead: false });
-          }
-          return { rows: stub.session, columns: [], columnTypes: [], rowCount: 1, affectedRows: 0 };
-        }
         if (sql.includes("count(*) as n from master..sysprocesses")) {
+          if (stub.probeError) {
+            throw Object.assign(new Error(stub.probeError), { connectionDead: false });
+          }
           const live = stub.sessionLingers > 0 ? 1 : 0;
           stub.sessionLingers--;
           return {
@@ -96,7 +94,7 @@ vi.mock("../native/index.js", () => {
           };
         }
         const rows = sql.includes("@@isolation as iso")
-          ? [{ iso: 1 }]
+          ? [{ iso: 1, spid: stub.spid }]
           : sql.includes("@@trancount as tc")
             ? [{ tc: 0, ch: 0 }]
             : [];
@@ -203,7 +201,8 @@ afterEach(() => {
   stub.events.length = 0;
   stub.onSend = undefined;
   stub.beginError = undefined;
-  stub.session = [{ spid: 42, kpid: 7 }];
+  stub.spid = 42;
+  stub.probeError = undefined;
   stub.sessionLingers = 0;
 });
 
@@ -1275,15 +1274,12 @@ describe("bulkInsert: a failed copy settles before it rejects", () => {
     expect(err.settled).toBe(true);
     expect(err.message).toMatch(/The server ended its session \d+ ms later\.$/);
     expect(probes()).toEqual(
-      Array(3).fill("select count(*) as n from master..sysprocesses where spid = 42 and kpid = 7")
+      Array(3).fill("select count(*) as n from master..sysprocesses where spid = 42")
     );
-    // Read on the copy's connection before the copy; looked for after it on another, now closed.
-    expect(stub.events.indexOf("query select spid, kpid from master..")).toBeLessThan(
-      stub.events.indexOf("begin")
-    );
+    // Looked for on a connection of its own, closed since.
     expect(conn.isConnected).toBe(false);
     expect(stub.opened.size).toBe(0);
-    // As it was in every other way.
+    // As it was in every other way; settled, so worth trying again.
     expect([err.kind, err.retryable, err.connectionDead]).toEqual(["timeout", true, true]);
     expect(err.cause).toBeInstanceOf(SybaseTimeoutError);
   });
@@ -1297,14 +1293,24 @@ describe("bulkInsert: a failed copy settles before it rejects", () => {
     );
     expect(probes().length).toBeGreaterThanOrEqual(2);
     expect(stub.opened.size).toBe(0);
+    // A repeat would race the batch in doubt.
+    expect(err.retryable).toBe(false);
   });
 
-  it("is not settled when its session could not be read", async () => {
-    stub.session = "Msg 10330: SELECT permission denied on object sysprocesses";
+  it("is not settled when its session is not known", async () => {
+    stub.spid = undefined;
     const { err } = await timedOutCommit();
     expect(err.settled).toBe(false);
-    expect(err.message).toMatch(/Its server session was not known/);
+    expect(err.message).toMatch(/Its server session is not known/);
     expect(probes()).toHaveLength(0);
+  });
+
+  it("is not settled when looking for its session fails", async () => {
+    stub.probeError = "Msg 10330: SELECT permission denied on object sysprocesses";
+    const { err } = await timedOutCommit();
+    expect(err.settled).toBe(false);
+    expect(err.message).toMatch(/Looking for its server session \(spid 42\) failed \(Msg 10330/);
+    expect(stub.opened.size).toBe(0);
   });
 
   it("does not wait with settleTimeoutMs 0", async () => {
@@ -1322,14 +1328,6 @@ describe("bulkInsert: a failed copy settles before it rejects", () => {
       .catch((e: unknown) => e)) as SybaseBulkCopyError;
     expect([err.connectionDead, err.settled]).toEqual([false, true]);
     expect(probes()).toHaveLength(0);
-  });
-
-  it("reads a connection's session once", async () => {
-    twoColumns();
-    const conn = await connected();
-    await conn.bulkInsert({ table: "t", rows: [[1, "a"]] });
-    await conn.bulkInsert({ table: "t", rows: [[2, "b"]] });
-    expect(stub.queries.filter(sql => sql.includes("where spid = @@spid"))).toHaveLength(1);
   });
 
   it("refuses a negative settleTimeoutMs", async () => {

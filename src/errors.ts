@@ -260,7 +260,8 @@ export class SybaseBulkCopyError extends SybaseError {
    * Whether the same copy may succeed if tried again: a lost connection, a
    * timeout, or a wait for locks that failed — a deadlock (Msg 1205), the
    * server out of locks (1204), a lock wait timed out (12205). Never for rows
-   * that were refused. (Out of locks again and again, the copy's own batches
+   * that were refused, nor while {@link rowsInDoubt} rows may still be committed (not
+   * {@link settled}). (Out of locks again and again, the copy's own batches
    * may be what takes them: a smaller `batchSize` takes fewer.) (`connectionDead` says nothing of this: a failed copy is
    * always abandoned by closing its connection, which is what rolls back its
    * open batch.) What to send again is the caller's to work out:
@@ -330,11 +331,14 @@ export class SybaseBulkCopyError extends SybaseError {
     super(message, details.connectionDead);
     this.name = "SybaseBulkCopyError";
     this.kind = details.kind;
+    this.settled = details.settled ?? !details.connectionDead;
+    // Not while a batch in doubt may still commit: a repeat would race it.
     this.retryable =
-      details.kind === "connection" ||
-      details.kind === "timeout" ||
-      (details.kind === "server" &&
-        TRANSIENT_SERVER_ERRORS.has((details.cause as { msgNo?: unknown } | undefined)?.msgNo));
+      (this.settled || details.rowsInDoubt === 0) &&
+      (details.kind === "connection" ||
+        details.kind === "timeout" ||
+        (details.kind === "server" &&
+          TRANSIENT_SERVER_ERRORS.has((details.cause as { msgNo?: unknown } | undefined)?.msgNo)));
     this.rowsCommitted = details.rowsCommitted;
     this.rowsInDoubt = details.rowsInDoubt;
     this.batches = details.batches;
@@ -342,7 +346,6 @@ export class SybaseBulkCopyError extends SybaseError {
     this.rejectedCount = details.rejectedCount ?? details.rejected.length;
     this.row = details.row;
     this.column = details.column;
-    this.settled = details.settled ?? !details.connectionDead;
     if (details.cause !== undefined) {
       Object.defineProperty(this, "cause", {
         value: details.cause,

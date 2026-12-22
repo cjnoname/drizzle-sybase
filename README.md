@@ -286,11 +286,11 @@ has ended that connection's session, or `settleTimeoutMs` (default 60 s, on top 
 last batch, which under a slow disk can take minutes — before it notices the connection is gone,
 and until then the table does not show the copy's rows: counting them at once can find none of a
 batch that is about to commit, and sending the copy again races the abandoned one (its rows meet
-the new ones as duplicate keys, or the other way round). The connection's session (`spid` and
-`kpid`, read from `master..sysprocesses` before its first copy) is looked for on a connection of
-its own, every 500 ms. `err.settled` says whether the server is done: true — or the connection was
+the new ones as duplicate keys, or the other way round). The connection's session (its `@@spid`, read
+when it opened) is looked for in `master..sysprocesses` on a connection of its own, every 500 ms. `err.settled` says whether the server is done: true — or the connection was
 kept — and the table holds all it ever will of the copy; false (the session outlived the wait, or
-could not be looked for) and what the copy left is not known yet.
+could not be looked for) and what the copy left is not known yet — and, with rows in doubt, the copy
+is not `retryable`: a repeat would race the batch that may still commit.
 
 **Bulk copy is not an `insert`: CHECK constraints, foreign keys, rules and
 triggers are not applied.** This is ASE's bulk copy itself — the `bcp` utility
