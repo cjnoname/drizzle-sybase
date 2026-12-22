@@ -326,6 +326,12 @@ const warnOnTimeZoneMismatch = (config: SybaseConnectionConfig, serverOffset: nu
   }
 };
 
+/** Default `settleTimeoutMs` of a bulk copy. */
+const DEFAULT_SETTLE_TIMEOUT_MS = 60_000;
+
+/** How often a failed copy looks whether the server has ended its session. */
+const SETTLE_POLL_MS = 500;
+
 /**
  * A single Sybase connection wrapping the native FreeTDS handle.
  *
@@ -334,6 +340,8 @@ const warnOnTimeZoneMismatch = (config: SybaseConnectionConfig, serverOffset: nu
  */
 export class SybaseConnection {
   private handle: unknown = null;
+  /** The server session (`@@spid`) of the current handle, read when it was opened. */
+  private spid: number | undefined;
   private closed = false;
   /**
    * Bumped whenever the handle is given up (closed or replaced). A call belongs
@@ -419,16 +427,18 @@ export class SybaseConnection {
     // {@link resetSessionState} restores.
     let isolation: number | undefined;
     let serverOffset: number | undefined;
+    let spid: number | undefined;
     try {
       const { rows } = (await native.query(
         handle,
         "if @@tranchained = 1 set chained off\n" +
           // In seconds: the two clocks are read an instant apart, and datediff
           // counts boundaries crossed, so a minute count can be off by one.
-          "select @@isolation as iso, datediff(second, getutcdate(), getdate()) as tz",
+          "select @@isolation as iso, datediff(second, getutcdate(), getdate()) as tz, @@spid as spid",
         {}
       )) as unknown as QueryResult;
       isolation = readServerInt(rows, "iso");
+      spid = readServerInt(rows, "spid");
       const offsetSeconds = readServerInt(rows, "tz");
       serverOffset = offsetSeconds === undefined ? undefined : Math.round(offsetSeconds / 60);
     } catch (err: any) {
@@ -455,6 +465,7 @@ export class SybaseConnection {
       });
     }
     this.baseline = isolation;
+    this.spid = spid;
     this.handle = handle;
     warnOnUnconvertedCharset(this.config, native.serverCharset(handle));
     if (serverOffset !== undefined && this.config.warnOnTimeZoneMismatch !== false) {
@@ -589,6 +600,8 @@ export class SybaseConnection {
       });
     }
     const { timeoutS, hardMs } = this.timeoutsFor(options);
+    // The session a failed copy waits for the server to end (settleAbandonedCopy).
+    const spid = this.spid;
     // On the monotonic clock: a wall-clock step must not stretch or cut it.
     const deadline = performance.now() + hardMs;
     const deadlineError = () =>
@@ -658,10 +671,80 @@ export class SybaseConnection {
       if (!(err instanceof SybaseBulkCopyError) || err.connectionDead) {
         this.closeHandle(handle);
       }
+      clearTimeout(timer);
+      if (err instanceof SybaseBulkCopyError && err.connectionDead) {
+        throw await this.settleAbandonedCopy(
+          err,
+          spid,
+          options.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS
+        );
+      }
       throw err;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * `err`, once the server has ended session `spid` — that of the connection the copy gave up — or
+   * `waitMs` has passed: {@link SybaseBulkCopyError.settled} says which. Until then the server may
+   * still be loading or committing the copy's last batch, and its table does not show what the copy
+   * left. Looked for on a connection of its own. A `spid` another session took in the meantime only
+   * keeps it waiting: never settled when it is not.
+   */
+  private async settleAbandonedCopy(
+    err: SybaseBulkCopyError,
+    spid: number | undefined,
+    waitMs: number
+  ): Promise<SybaseBulkCopyError> {
+    const started = performance.now();
+    const left = () => waitMs - (performance.now() - started);
+    let note = `The server had not ended its session (spid ${spid}) after ${waitMs} ms: what it left is not known yet`;
+    let settled = false;
+    if (spid === undefined) {
+      note = "Its server session is not known, so what it left is not known yet";
+    } else if (waitMs > 0) {
+      const probe = new SybaseConnection({
+        ...this.config,
+        timeout: Math.max(1, Math.min(this.config.timeout ?? 30, Math.ceil(left() / 1000))),
+        warnOnTimeZoneMismatch: false
+      });
+      try {
+        await probe.connect();
+        for (;;) {
+          const { rows } = await probe.query(
+            `select count(*) as n from master..sysprocesses where spid = ${spid}`,
+            { timeoutSeconds: 30, hardTimeoutMs: Math.max(1000, Math.ceil(left())) }
+          );
+          if (readServerInt(rows, "n") === 0) {
+            settled = true;
+            note = `The server ended its session ${Math.round(performance.now() - started)} ms later`;
+            break;
+          }
+          if (left() < SETTLE_POLL_MS) {
+            break;
+          }
+          await new Promise(resolve => setTimeout(resolve, SETTLE_POLL_MS));
+        }
+      } catch (probeErr) {
+        note = `Looking for its server session (spid ${spid}) failed (${messageOf(probeErr)}): what it left is not known yet`;
+      } finally {
+        probe.close();
+      }
+    }
+    return new SybaseBulkCopyError(`${err.message} ${note}.`, {
+      rowsCommitted: err.rowsCommitted,
+      rowsInDoubt: err.rowsInDoubt,
+      batches: err.batches,
+      rejected: err.rejected,
+      rejectedCount: err.rejectedCount,
+      row: err.row,
+      column: err.column,
+      connectionDead: err.connectionDead,
+      kind: err.kind,
+      cause: err.cause,
+      settled
+    });
   }
 
   /**

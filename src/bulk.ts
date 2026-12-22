@@ -167,6 +167,14 @@ export interface SybaseBulkInsertOptions {
    * Default: `max(2 * timeoutSeconds * 1000, 30000)`.
    */
   hardTimeoutMs?: number;
+  /**
+   * How long, in ms, a copy that failed after giving up its connection waits for the server to end
+   * that connection's session before it rejects (see `SybaseBulkCopyError.settled`): the server
+   * finishes the command it is in — a batch it is still loading or committing — before it notices
+   * the connection is gone, and until then the table does not show what the copy left. Comes on top
+   * of `hardTimeoutMs`. Default: 60000.
+   */
+  settleTimeoutMs?: number;
 }
 
 /** What a successful bulk copy did. */
@@ -251,6 +259,7 @@ export const validateBulkInsertOptions = (options: SybaseBulkInsertOptions): voi
   checkInteger("maxErrors", options.maxErrors, 0, Number.MAX_SAFE_INTEGER);
   checkInteger("timeoutSeconds", options.timeoutSeconds, 1, Math.floor(MAX_INT32 / 2000));
   checkInteger("hardTimeoutMs", options.hardTimeoutMs, 1, MAX_INT32);
+  checkInteger("settleTimeoutMs", options.settleTimeoutMs, 0, MAX_INT32);
   for (const flag of ["keepIdentity", "ignoreDefaults", "allowConstraintBypass"] as const) {
     if (options[flag] !== undefined && typeof options[flag] !== "boolean") {
       throw new TypeError(`bulkInsert: ${flag} must be a boolean`);

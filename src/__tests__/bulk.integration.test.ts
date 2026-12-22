@@ -1663,20 +1663,6 @@ describe.skipIf(!hasConfig)(
       );
     };
 
-    /** The server rolls back what a dropped connection left uncommitted, soon but not at once. */
-    const settledCount = async () => {
-      let last = -1;
-      for (let i = 0; i < 20; i++) {
-        const n = await count();
-        if (n === last) {
-          return n;
-        }
-        last = n;
-        await new Promise(resolve => setTimeout(resolve, 250));
-      }
-      return last;
-    };
-
     it("reports a batch whose commit answer was lost as in doubt — here, committed", async () => {
       await fresh();
       const err = await copyThrough({ afterCommit: 2 }, 3000, 1000);
@@ -1685,8 +1671,10 @@ describe.skipIf(!hasConfig)(
       expect(err.batches).toEqual([{ rows: 1000 }]);
       expect(err.rowsInDoubt).toBe(1000);
       expect(err.message).toMatch(/the commit of the last batch \(1000 rows\) was under way/);
-      // The server did get the whole batch: it committed. Only the answer was lost.
-      expect(await settledCount()).toBe(2000);
+      // The server did get the whole batch: it committed. Only the answer was lost. Settled: the
+      // count read at once is the last word.
+      expect(err.settled).toBe(true);
+      expect(await count()).toBe(2000);
     }, 60_000);
 
     it("reports a batch whose commit never reached the server as in doubt — here, not committed", async () => {
@@ -1694,7 +1682,8 @@ describe.skipIf(!hasConfig)(
       const err = await copyThrough({ beforeCommit: 1 }, 2000, "all");
       expect(err.rowsCommitted).toBe(0);
       expect(err.rowsInDoubt).toBe(2000);
-      expect(await settledCount()).toBe(0);
+      expect(err.settled).toBe(true);
+      expect(await count()).toBe(0);
     }, 60_000);
 
     it("reports nothing in doubt when the connection is lost while rows are still sent", async () => {
@@ -1703,7 +1692,8 @@ describe.skipIf(!hasConfig)(
       expect(err).toBeInstanceOf(SybaseBulkCopyError);
       expect(err.rowsCommitted).toBe(0);
       expect(err.rowsInDoubt).toBe(0);
-      expect(await settledCount()).toBe(0);
+      expect(err.settled).toBe(true);
+      expect(await count()).toBe(0);
     }, 60_000);
   }
 );

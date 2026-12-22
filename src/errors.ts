@@ -221,7 +221,9 @@ export interface SybaseBulkRejectedRow {
  * batch that was open when it failed is rolled back, except in one case: when
  * the connection was lost (or the deadline passed) while the server was
  * committing it, the answer never arrived, and {@link rowsInDoubt} rows may or
- * may not have been committed. Only then does the caller have to look.
+ * may not have been committed. Only then does the caller have to look — once
+ * {@link settled}: a copy that gave up its connection rejects once the server has
+ * ended that session (or `settleTimeoutMs` passed), so the table shows what it left.
  *
  * {@link cause} holds the underlying error: a `SybaseTimeoutError` for a
  * timeout, a `SybaseConnectionError` for a lost connection, a
@@ -258,7 +260,8 @@ export class SybaseBulkCopyError extends SybaseError {
    * Whether the same copy may succeed if tried again: a lost connection, a
    * timeout, or a wait for locks that failed — a deadlock (Msg 1205), the
    * server out of locks (1204), a lock wait timed out (12205). Never for rows
-   * that were refused. (Out of locks again and again, the copy's own batches
+   * that were refused, nor while {@link rowsInDoubt} rows may still be committed (not
+   * {@link settled}). (Out of locks again and again, the copy's own batches
    * may be what takes them: a smaller `batchSize` takes fewer.) (`connectionDead` says nothing of this: a failed copy is
    * always abandoned by closing its connection, which is what rolls back its
    * open batch.) What to send again is the caller's to work out:
@@ -296,6 +299,17 @@ export class SybaseBulkCopyError extends SybaseError {
   /** Column the copy failed on, when it failed on a value. */
   readonly column?: string;
 
+  /**
+   * Whether the server is done with the copy, so the table now holds all it ever will of it: the
+   * connection was kept (nothing of the copy is still running), or it was given up and the server
+   * was then seen to end its session (`settleTimeoutMs`). Only then does counting the copy's rows in
+   * the table tell what {@link rowsInDoubt} did — and only then is a repeat of the copy not racing
+   * the abandoned one. False when that session was still there when the wait ended, or could not be
+   * looked for: what the copy left is then not known yet, rows that are not in the table may still
+   * be committed, and a repeat may meet the abandoned copy's rows.
+   */
+  readonly settled: boolean;
+
   constructor(
     message: string,
     details: {
@@ -310,16 +324,21 @@ export class SybaseBulkCopyError extends SybaseError {
       connectionDead: boolean;
       kind: SybaseBulkFailureKind;
       cause?: unknown;
+      /** Default: whether the connection was kept (`!connectionDead`). */
+      settled?: boolean;
     }
   ) {
     super(message, details.connectionDead);
     this.name = "SybaseBulkCopyError";
     this.kind = details.kind;
+    this.settled = details.settled ?? !details.connectionDead;
+    // Not while a batch in doubt may still commit: a repeat would race it.
     this.retryable =
-      details.kind === "connection" ||
-      details.kind === "timeout" ||
-      (details.kind === "server" &&
-        TRANSIENT_SERVER_ERRORS.has((details.cause as { msgNo?: unknown } | undefined)?.msgNo));
+      (this.settled || details.rowsInDoubt === 0) &&
+      (details.kind === "connection" ||
+        details.kind === "timeout" ||
+        (details.kind === "server" &&
+          TRANSIENT_SERVER_ERRORS.has((details.cause as { msgNo?: unknown } | undefined)?.msgNo)));
     this.rowsCommitted = details.rowsCommitted;
     this.rowsInDoubt = details.rowsInDoubt;
     this.batches = details.batches;
